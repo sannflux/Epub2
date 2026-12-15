@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import datetime as dt
+import functools
 import html
 import io
 import logging
@@ -33,7 +34,7 @@ XML_BAD = re.compile("[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010fff
 CID = re.compile(r"\(cid:\d+\)")
 END_PUNCT = re.compile(r"""[.!?…:"'”’」』\]\)>»*~\u3002\uff01\uff1f]\s*$""")
 NEW_START = re.compile(r"""^\s*["'“‘「『\[\(<«A-Z0-9*•—–\-]""")
-BULLET = re.compile(r"^\s*([•◦▪■●○‣]|[-–*]\s|\(?\d{1,2}[.)]\s|\(?[a-z]\)\s)")
+BULLET = re.compile(r"^\s*([•◦▪■●○‣➢]|[-–*]\s|\(?\d{1,2}[.)](\s|(?=[A-Z][a-z]))|\(?[a-z]\)\s)")
 CHAPTER = re.compile(
     r"^\s*(chapter|prologue|epilogue|part|book|volume|vol\.|episode|ep\.|arc|interlude|"
     r"afterword|foreword|preface|introduction|appendix|bab)\b", re.I)
@@ -46,7 +47,13 @@ CONTENTS_WORDS = {"contents", "tableofcontents", "daftarisi", "toc"}
 GENERIC_TITLE = re.compile(r"^\s*(cover|title ?page|copyright|contents|table of contents|front matter)\s*$", re.I)
 BOLD_NAME = re.compile(r"bold|black|heavy|demi|[-,]bd(it)?(mt)?$", re.I)
 ITALIC_NAME = re.compile(r"italic|oblique|[-,](bd|light|medium|regular)?it(mt)?$", re.I)
+SYMBOL_FONT = re.compile(r"wingding|webding|dingbat", re.I)
+# Wingdings codes that mean something other than "bullet"
+SYMBOLS = {"ü": "✓", "û": "✗", "þ": "☑", "ý": "☒", "¨": "☐", "è": "→", "à": "→", "ð": "→"}
 WORD = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
+NUMBER = re.compile(r"\s*([\d<>≤≥~+\-–$%#.]|N/?A\b)")  # a cell holding a value, not a column name
+SCREEN = 320  # width of the text on a phone, in CSS pixels
+TABLE_FONTS = (("t3", 0.9), ("t5", 0.8), ("t9", 0.68))  # CSS class, size relative to the text
 NO_SPACE_END = re.compile(r"\w-$|\S[\u2013\u2014]$")  # "self-" or a dash: join without a space
 
 
@@ -56,6 +63,16 @@ def clean(text: str) -> str:
     for bad, good in LIGATURES.items():
         text = text.replace(bad, good)
     return text.replace("\uf0b7", "•").replace("\uf0a7", "•").replace("\xa0", " ")
+
+
+def symbol(text: str) -> str:
+    """The readable form of a character from a decorative symbol font."""
+    code = ord(text[0])
+    if 0xF000 <= code <= 0xF0FF:
+        code -= 0xF000
+    elif code > 0xFF:
+        return text  # already a proper symbol
+    return text if code <= 0x20 else SYMBOLS.get(chr(code), "•")
 
 
 def vocabulary(pages) -> set:
@@ -102,6 +119,7 @@ class Line:
     runs: list  # [[text, (bold, italic, superscript)], ...] or [file, "img"]
     size: float
     first_w: float = 0.0  # width of the first word
+    font: str = ""  # the font of most of its letters
 
     @property
     def text(self) -> str:
@@ -226,8 +244,45 @@ def view_box(page):
     return box if box[2] - box[0] > 1 and box[3] - box[1] > 1 else tuple(m)
 
 
+def bezier_range(p0, p1, p2, p3):
+    """Values a curve reaches along one axis: its ends and turning points."""
+    a, b, c = p1 - p0, p2 - p1, p3 - p2
+    qa, qb = a - 2 * b + c, 2 * (b - a)
+    turns = []
+    if abs(qa) < 1e-9:
+        turns = [-a / qb] if abs(qb) > 1e-9 else []
+    elif qb * qb >= 4 * qa * a:
+        turns = [(-qb + s * (qb * qb - 4 * qa * a) ** 0.5) / (2 * qa) for s in (1, -1)]
+    return [p0, p3] + [(1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * p1 + 3 * (1 - t) * t * t * p2 + t ** 3 * p3
+                       for t in turns if 0 < t < 1]
+
+
+def extent(o):
+    """(x0, top, x1, bottom) of an object. pdfplumber looks only at where the segments of a
+    curve end, so arcs and circles would come out too small and get cut off."""
+    plain = o["x0"], o["top"], o["x1"], o["bottom"]
+    if o.get("object_type") != "curve" or not o.get("path"):
+        return plain
+    xs, ys, now, start = [], [], None, None
+    for op, *pts in o["path"]:
+        if op == "h":
+            now = start
+        elif op in ("c", "v", "y") and now:
+            first, second, end = pts if op == "c" else (now, *pts) if op == "v" else (pts[0], pts[1], pts[1])
+            xs += bezier_range(now[0], first[0], second[0], end[0])
+            ys += bezier_range(now[1], first[1], second[1], end[1])
+            now = end
+        elif pts:
+            xs += [pt[0] for pt in pts]
+            ys += [pt[1] for pt in pts]
+            now = pts[-1]
+            start = now if op == "m" else start
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else plain
+
+
 def shift(o, box):
-    return (o["x0"] - box[0], o["top"] - box[1], o["x1"] - box[0], o["bottom"] - box[1])
+    x0, top, x1, bottom = extent(o)
+    return (x0 - box[0], top - box[1], x1 - box[0], bottom - box[1])
 
 
 def font_styles(page) -> dict:
@@ -254,10 +309,10 @@ def font_styles(page) -> dict:
 
 
 def page_chars(page, box):
-    """Visible horizontal characters -> (chars, garbled, rotation)."""
+    """Visible horizontal characters -> (chars, garbled, rotation, boxes of sideways text)."""
     styles = font_styles(page)
     width, height = box[2] - box[0], box[3] - box[1]
-    chars, seen, angles, cids = [], {}, Counter(), 0
+    chars, angles, cids, sideways = [], Counter(), 0, []
     for c in page.chars:
         if CID.match(c["text"]):
             cids += 1
@@ -266,6 +321,7 @@ def page_chars(page, box):
         if abs(b) > 0.2 * abs(a) or not c.get("upright", True):
             if abs(b) > 4 * abs(a):  # sideways text (not a diagonal watermark)
                 angles[-90 if b > 0 else 90] += 1
+                sideways.append(shift(c, box))
             continue
         x0, top, x1, bottom = shift(c, box)
         text = clean(c["text"])
@@ -274,21 +330,73 @@ def page_chars(page, box):
             continue
         name = str(c["fontname"])
         bold, italic = styles.get(name, (False, False))
-        key = (text, round(x0 / 2), round(top / 2))
-        if key in seen:  # text printed twice = fake bold
-            seen[key]["bold"] = True
-            continue
+        if SYMBOL_FONT.search(name):
+            text = symbol(text)
         item = {"text": text, "x0": x0, "x1": x1, "top": top, "bottom": bottom, "size": c["size"],
-                "outside": middle > width,  # kept only if it belongs to a table
+                "font": name, "outside": middle > width,  # kept only if it belongs to a table
                 "bold": bold or bool(BOLD_NAME.search(name)),
                 "italic": italic or bool(ITALIC_NAME.search(name))}
-        seen[key] = item
         chars.append(item)
+    chars = drop_twins(drop_hidden_text(chars))
     garbled = cids > 20 and cids > 0.3 * (len(chars) + cids)
     angle = 0
     if angles and sum(angles.values()) > max(40, len(chars)):
         angle = angles.most_common(1)[0][0]
-    return chars, garbled, angle
+    return chars, garbled, angle, sideways
+
+
+def drop_hidden_text(chars):
+    """Remove text that another text is printed over (shadows, text left under a table)."""
+    runs = []  # characters in the order they were drawn, split where the pen jumps
+    for i, ch in enumerate(chars):
+        last = chars[runs[-1][-1]] if runs else None
+        if (last and abs(ch["top"] - last["top"]) <= 0.3 * ch["size"]
+                and -1 <= ch["x0"] - last["x0"] and ch["x0"] - last["x1"] <= 3 * ch["size"]):
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+
+    def covers(a, b):
+        overlap = min(a["x1"], b["x1"]) - max(a["x0"], b["x0"])
+        return (overlap > 0.4 * min(a["x1"] - a["x0"], b["x1"] - b["x0"])
+                and abs(a["top"] - b["top"]) < 0.5 * a["size"])
+
+    text_of = lambda items: "".join(c["text"] for c in items).casefold()
+    hidden, near = set(), defaultdict(list)
+    for later in runs:
+        ink = [chars[i] for i in later if not chars[i]["text"].isspace()]
+        if not ink:
+            continue
+        x0, x1 = min(c["x0"] for c in ink), max(c["x1"] for c in ink)
+        band = int(ink[0]["top"] // 20)
+        for earlier, ex0, ex1, under in (r for k in (band - 1, band, band + 1) for r in near.get(k, ())):
+            if ex1 <= x0 or ex0 >= x1:
+                continue
+            hits = sum(any(covers(a, b) for b in ink) for a in under)
+            if hits >= max(4, 0.3 * min(len(under), len(ink))):
+                hidden.update(earlier)
+                if text_of(under) == text_of(ink):  # the same words twice: fake bold
+                    for c in ink:
+                        c["bold"] = True
+        near[band].append((later, x0, x1, ink))
+    return [c for i, c in enumerate(chars) if i not in hidden]
+
+
+def drop_twins(chars):
+    """Keep one of two equal letters printed on the same spot: fake bold."""
+    kept, seen = [], defaultdict(list)
+    for c in chars:
+        x0, top, width = c["x0"], c["top"], c["x1"] - c["x0"]
+        gx, gy = int(x0 // 8), int(top // 8)
+        twin = next((o for dx in (-1, 0, 1) for dy in (-1, 0, 1) for o in seen.get((c["text"], gx + dx, gy + dy), ())
+                     if abs(o["x0"] - x0) < 0.45 * min(width, o["x1"] - o["x0"])
+                     and abs(o["top"] - top) < 0.2 * c["size"]), None)
+        if twin:
+            twin["bold"] = True
+            continue
+        seen[(c["text"], gx, gy)].append(c)
+        kept.append(c)
+    return kept
 
 
 def make_line(seg):
@@ -314,8 +422,9 @@ def make_line(seg):
             runs.append([c["text"], style])
         prev, spaced = c, False
     x0, x1 = solid[0]["x0"], max(c["x1"] for c in solid)
+    font = Counter(c.get("font", "") for c in solid).most_common(1)[0][0]
     return Line(x0, min(c["top"] for c in solid), x1, max(c["bottom"] for c in solid),
-                runs, size, first_w or x1 - x0)
+                runs, size, first_w or x1 - x0, font)
 
 
 def build_lines(chars):
@@ -449,40 +558,220 @@ def find_boxes(page, box, lines, tables, single_cells):
     return boxes
 
 
-def find_figures(page, box, lines, tables, boxes=()):
-    """Vector drawings (charts, diagrams) are kept as pictures."""
+def arrow_head(b, obj) -> bool:
+    """A small filled triangle: the tip of a connector in a flow chart."""
+    w, h = b[2] - b[0], b[3] - b[1]
+    return (obj["object_type"] == "curve" and bool(obj.get("fill")) and 2 <= min(w, h) and max(w, h) <= 16
+            and len({(round(x), round(y)) for x, y in obj.get("pts") or ()}) in (3, 4))
+
+
+def drawn_shapes(page, box):
+    """-> [(box, object)] of everything drawn, except frames around the whole page."""
     width, height = box[2] - box[0], box[3] - box[1]
-    shapes, curvy = [], []
     objs = [*page.rects, *page.curves, *page.lines]
-    if not objs or len(objs) > 6000:
-        return [], lines
-    for o in objs:
-        b = shift(o, box)
-        taken = [t.bbox for t in tables] + list(boxes)
-        if (b[2] - b[0] > 0.95 * width and b[3] - b[1] > 0.9 * height) or any(
-                inside((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, k, 3) for k in taken):
+    if len(objs) > 6000:
+        return []
+    shapes = [(shift(o, box), o) for o in objs]
+    return [(b, o) for b, o in shapes if not (b[2] - b[0] > 0.95 * width and b[3] - b[1] > 0.9 * height)]
+
+
+def outside_of(obj, areas, box) -> bool:
+    x, y = (obj["x0"] + obj["x1"]) / 2 - box[0], (obj["top"] + obj["bottom"]) / 2 - box[1]
+    return not any(inside(x, y, a, 1) for a in areas)
+
+
+def find_diagrams(page, box, chars):
+    """Flow charts (boxes of text joined by arrows) are kept whole, as one picture."""
+    width, height = box[2] - box[0], box[3] - box[1]
+    shapes = drawn_shapes(page, box)
+    if not any(arrow_head(b, o) for b, o in shapes):
+        return []
+    ink = [((c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2) for c in chars if not c["text"].isspace()]
+    found = []
+    for bbox, members in cluster_rects([b for b, _ in shapes], 8):
+        group = [shapes[i] for i in members]
+        if not any(arrow_head(b, o) for b, o in group):
+            continue
+        frames = [b for b, o in group if o["object_type"] != "line" and b[2] - b[0] >= 40 and b[3] - b[1] >= 14
+                  and sum(inside(x, y, b) for x, y in ink) >= 3]
+        if len(cluster_rects(frames, 2)) < 2:  # shapes that touch are one box (or a table)
+            continue
+        parts = [bbox] + [(x, y, x, y) for x, y in ink if inside(x, y, bbox, 4)]
+        found.append(clip((min(p[0] for p in parts) - 3, min(p[1] for p in parts) - 3,
+                           max(p[2] for p in parts) + 3, max(p[3] for p in parts) + 3), width, height))
+    return found
+
+
+def close_to(a, b, gap) -> bool:
+    """Two areas that stand in line with each other, no further than `gap` apart."""
+    dx = max(b[0] - a[2], a[0] - b[2], 0)
+    dy = max(b[1] - a[3], a[1] - b[3], 0)
+    return min(dx, dy) == 0 and max(dx, dy) <= gap
+
+
+def union(boxes):
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
+def find_figures(page, box, lines, tables, boxes=()):
+    """Vector drawings (charts, diagrams) are kept as pictures.
+    -> (pictures, lines outside them, text boxes that are not part of a picture)."""
+    width, height = box[2] - box[0], box[3] - box[1]
+    boxes = list(boxes)
+    taken = [t.bbox for t in tables] + boxes
+    shapes, curvy, axis = [], [], []
+    for b, o in drawn_shapes(page, box):
+        w, h = b[2] - b[0], b[3] - b[1]
+        if any(inside((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, k, 3) for k in taken):
             continue
         shapes.append(b)
-        curvy.append(o["object_type"] != "rect" and b[2] - b[0] > 3 and b[3] - b[1] > 3)
-    figures = []
-    for bbox, members in cluster_rects(shapes, 8):
-        bbox = clip(bbox, width, height)
+        curvy.append(o["object_type"] != "rect" and w > 3 and h > 3)
+        axis.append((w <= 3 and h >= 40) or (h <= 3 and w >= 60))
+    if not shapes:
+        return [], lines, boxes
+
+    groups = cluster_rects(shapes, 8)
+    seeds = []
+    for k, (bbox, members) in enumerate(groups):
         w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
         bends = sum(curvy[i] for i in members)
-        if w < 60 or h < 40 or (len(members) < 8 and bends < 2):
+        chart = len(members) >= 8 or bends >= 2 or (bends and any(axis[i] for i in members))
+        if w >= 60 and h >= 40 and chart:
+            seeds.append(k)
+
+    def words_in(area_box):
+        return [ln for ln in lines if inside(*center(ln), area_box)]
+
+    def small_print(found):
+        return len(found) <= 3 and all(len(ln.text) <= 30 for ln in found)
+
+    figures, used = [], set()
+    for k in sorted(seeds, key=lambda k: -area(groups[k][0])):
+        if k in used:
             continue
-        within = [l for l in lines if inside(*center(l), bbox)]
+        used.add(k)
+        current, growing = groups[k][0], True
+        while growing:  # take in the loose parts of the same drawing: tips, keys, bases
+            growing = False
+            for j, (other, _) in enumerate(groups):
+                rule = ((other[3] - other[1] <= 3 and other[2] - other[0] >= 0.6 * width)
+                        or (other[2] - other[0] <= 3 and other[3] - other[1] >= 0.6 * height))
+                if j not in used and not rule and close_to(current, other, 24) and (
+                        area(other) <= 0.5 * area(current) and small_print(words_in(other)) or j in seeds):
+                    current, growing = union([current, other]), True
+                    used.add(j)
+            for frame in list(boxes):  # the lowest step of a pyramid, a key in a frame
+                inner = words_in(frame)
+                if close_to(current, frame, 24) and sum(len(ln.text) for ln in inner) <= 40 and (
+                        min(current[2], frame[2]) - max(current[0], frame[0]) > 0.5 * (frame[2] - frame[0])):
+                    current, growing = union([current, frame]), True
+                    boxes.remove(frame)
+        bbox = clip(current, width, height)
+        w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        within = words_in(bbox)
         if sum(len(l.text) for l in within) > 400 or sum(
                 (l.x1 - l.x0) * (l.bottom - l.top) for l in within) > 0.25 * w * h:
             continue  # decoration around normal text
         grown = (bbox[0] - 24, bbox[1] - 14, bbox[2] + 24, bbox[3] + 14)
         labels = [l for l in lines if inside(*center(l), grown) and len(l.text) <= 30]
-        parts = [bbox] + [(l.x0, l.top, l.x1, l.bottom) for l in labels + within]
-        union = (min(p[0] for p in parts) - 2, min(p[1] for p in parts) - 2,
-                 max(p[2] for p in parts) + 2, max(p[3] for p in parts) + 2)
-        figures.append(Pic(clip(union, width, height), kind="figure"))
+        whole = union([bbox] + [(l.x0, l.top, l.x1, l.bottom) for l in labels + within])
+        whole = (whole[0] - 2, whole[1] - 2, whole[2] + 2, whole[3] + 2)
+        figures.append(Pic(clip(whole, width, height), kind="figure"))
         lines = [l for l in lines if l not in labels and l not in within]
-    return figures, lines
+    return figures, lines, boxes
+
+
+def compose(a, b):
+    """The matrix that applies `a` first and then `b` (PDF order: a, b, c, d, e, f)."""
+    return (a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3],
+            a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3],
+            a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5])
+
+
+def drawn_parts(pdf_page, limit=4000):
+    """Paths, gradient fills and placed drawings as pdfium sees them, in points from the top-left
+    of the page. pdfplumber cannot see gradient fills, so the levels of a pyramid made of them
+    would otherwise be cut off."""
+    kinds = [pdfium_c.FPDF_PAGEOBJ_PATH, pdfium_c.FPDF_PAGEOBJ_SHADING, pdfium_c.FPDF_PAGEOBJ_FORM]
+    space, found = {0: (1, 0, 0, 1, 0, 0)}, []
+    try:
+        for n, obj in enumerate(pdf_page.get_objects(filter=kinds, max_depth=4)):
+            if n > limit:
+                return []
+            matrix = space.get(obj.level)
+            if matrix is None:
+                continue
+            if obj.type == pdfium_c.FPDF_PAGEOBJ_FORM:  # what is inside is measured in the form's own units
+                space[obj.level + 1] = compose(obj.get_matrix().get(), matrix)
+                continue
+            left, bottom, right, top = obj.get_bounds()
+            corners = [(left, bottom), (left, top), (right, bottom), (right, top)]
+            found += [[matrix[0] * x + matrix[2] * y + matrix[4] for x, y in corners]
+                      + [matrix[1] * x + matrix[3] * y + matrix[5] for x, y in corners]]
+        parts = []
+        for xs, ys in ((f[:4], f[4:]) for f in found):
+            ax, ay = to_view(pdf_page, min(xs), max(ys))
+            bx, by = to_view(pdf_page, max(xs), min(ys))
+            parts.append((min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)))
+        return parts
+    except Exception:
+        return []
+
+
+def ink_in(pdf_page):
+    """-> function(box): how much of the box is painted (0..1), from a small picture of the page."""
+    image = pdf_page.render(scale=0.5).to_pil().convert("L")
+    levels = image.histogram()
+    paper = max(range(256), key=levels.__getitem__)
+    ink = image.point([0 if abs(v - paper) <= 12 else 255 for v in range(256)])
+
+    def painted(b):
+        x0, y0, x1, y1 = (round(v / 2) for v in b)
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(ink.width, max(x1, x0 + 1)), min(ink.height, max(y1, y0 + 1))
+        if x1 <= x0 or y1 <= y0:
+            return 0.0
+        crop = ink.crop((x0, y0, x1, y1)).histogram()
+        return crop[255] / max(1, (x1 - x0) * (y1 - y0))
+    return painted
+
+
+def complete_figures(pdf_page, figures, lines, width, height):
+    """Take the parts that pdfplumber cannot see (gradient fills) into the drawing they touch,
+    so that no level of a pyramid or end of a chart is cut off."""
+    if not figures:
+        return
+    parts = drawn_parts(pdf_page)
+    if not parts:
+        return
+    painted = None
+    for pic in figures:
+        first = current = tuple(pic.bbox)
+        inner = lambda b: [ln for ln in lines if inside(*center(ln), b)]  # noqa: E731
+        growing = True
+        while growing:
+            growing = False
+            for part in parts:
+                w, h = part[2] - part[0], part[3] - part[1]
+                if (w < 2 and h < 2) or (part[0] >= current[0] - 1 and part[1] >= current[1] - 1
+                                         and part[2] <= current[2] + 1 and part[3] <= current[3] + 1):
+                    continue
+                rule = (h <= 3 and w >= 0.6 * width) or (w <= 3 and h >= 0.6 * height)
+                page_wide = (w > 0.9 * width and h > 0.9 * height) or w * h > 0.5 * width * height
+                if rule or page_wide or not close_to(current, part, 10):
+                    continue
+                if len([ln for ln in inner(part) if not inside(*center(ln), current)]) >= 3:
+                    continue  # a panel behind running text
+                painted = painted or ink_in(pdf_page)
+                if painted(part) < 0.15:  # clipped away or white: nothing to see
+                    continue
+                current, growing = union([current, part]), True
+        current = clip(current, width, height)
+        if (area(current) > 3.5 * area(first) or area(current) > 0.6 * width * height
+                or sum(len(ln.text) for ln in inner(current)) > 250):
+            continue  # too much: it was not part of the drawing
+        pic.bbox = current
 
 
 def to_view(page, x, y):
@@ -547,15 +836,24 @@ def extract_pages(data, password, doc, progress):
             progress(0.7 * i / total, f"Reading page {i + 1} of {total}")
             try:
                 box = view_box(page)
-                chars, garbled, angle = page_chars(page, box)
-                tables, chars, single = extract_tables(page, box, chars)
+                chars, garbled, angle, sideways = page_chars(page, box)
+                rest, diagrams = page, find_diagrams(page, box, chars)
+                if diagrams:  # nothing inside a flow chart is read as text or as a table
+                    rest = page.filter(functools.partial(outside_of, areas=diagrams, box=box))
+                    chars = [c for c in chars if not any(inside(
+                        (c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2, d) for d in diagrams)]
+                tables, chars, single = extract_tables(rest, box, chars)
                 chars = [c for c in chars if not c["outside"]]
                 lines = build_lines(chars)
-                boxes = find_boxes(page, box, lines, tables, single)
-                figures, lines = find_figures(page, box, lines, tables, boxes)
+                boxes = find_boxes(rest, box, lines, tables, single)
+                figures, lines, boxes = find_figures(rest, box, lines, tables, boxes)
+                figures += [Pic(d, kind="figure") for d in diagrams]
+                for pic in figures:  # keep axis titles that run up the side of a chart
+                    extra = [s for s in sideways if close_to(pic.bbox, s, 30)]
+                    pic.bbox = union([pic.bbox, *extra])
                 pdf_page = doc[i]
                 pages.append(PageData(box[2] - box[0], box[3] - box[1], lines, tables,
-                                      page_pics(page, box) + figures, page_links(doc, pdf_page),
+                                      page_pics(rest, box) + figures, page_links(doc, pdf_page),
                                       garbled, angle, len(page.curves), boxes))
             except Exception as error:
                 # Keep the page as a picture instead of failing the whole book.
@@ -628,6 +926,34 @@ def remove_decorations(pages):
         page.pics = keep
 
 
+CAPTION = re.compile(r"^(fig(ure)?|table|chart|graph|source|image|photo|exhibit|note)s?\b", re.I)
+
+
+def attach_labels(pages, body):
+    """Put the keys and axis titles of a chart into its picture. They are short, and set
+    in another font or a smaller size than the running text."""
+    fonts = Counter()
+    for page in pages:
+        for line in page.lines:
+            fonts[line.font] += len(line.text)
+    usual = fonts.most_common(1)[0][0] if fonts else ""
+    for page in pages:
+        for pic in page.pics:
+            if pic.kind != "figure":
+                continue
+            for _ in range(3):
+                found = [ln for ln in page.lines
+                         if len(ln.text.strip()) <= 40 and not ln.text.rstrip().endswith((".", "!", "?", ":"))
+                         and not CAPTION.match(ln.text.strip())
+                         and ln.size <= 1.05 * body and (ln.font != usual or ln.size <= 0.88 * body)
+                         and close_to(pic.bbox, (ln.x0, ln.top, ln.x1, ln.bottom), 2.2 * body)]
+                if not found:
+                    break
+                pic.bbox = clip(union([pic.bbox] + [(ln.x0 - 2, ln.top - 2, ln.x1 + 2, ln.bottom + 2)
+                                                    for ln in found]), page.width, page.height)
+                page.lines = [ln for ln in page.lines if ln not in found]
+
+
 def mark_split_images(pages):
     """A picture broken over two pages is shown once, complete."""
     for first, second in zip(pages, pages[1:]):
@@ -688,7 +1014,7 @@ def merge_rows(lines, sep=" "):
             runs += [list(r) for r in b.runs]
             size = a.size if len(a.text) >= len(b.text) else b.size
             rows[-1] = Line(a.x0, min(a.top, b.top), max(a.x1, b.x1), max(a.bottom, b.bottom),
-                            runs, size, a.first_w)
+                            runs, size, a.first_w, a.font if len(a.text) >= len(b.text) else b.font)
         else:
             rows.append(line)
     return rows
@@ -890,6 +1216,7 @@ class Flow:
         self.body, self.pitch, self.headings = body, pitch, headings
         self.blocks, self.waiting = [], []
         self.cur, self.last, self.dropcap = None, None, ""
+        self.words = frozenset()  # vocabulary of the book
 
     def close(self):
         if self.cur:
@@ -943,18 +1270,24 @@ class Flow:
             return True
         if re.search(r"\w-$", prev.text.rstrip()) and line.text[:1].islower():
             return False  # the sentence plainly goes on
+        if BULLET.match(line.text):
+            return True
+        room, ends = prev_right - prev.x1, END_PUNCT.search(prev.text)
+        item = self.cur.lines[0]
+        if BULLET.match(item.text) and item.x0 + 0.4 * body < line.x0 < item.x0 + 4 * body:
+            return bool(ends) and room > line.first_w + 2 * body  # the hanging part of a list item
+        centred = is_centered(line, left, right) and is_centered(prev, prev_left, prev_right)
+        if (not ends and line.text[:1].islower() and not prev.text.rstrip().endswith(":")
+                and (centred or room < 0.3 * (prev_right - prev_left))):
+            return False  # the sentence plainly goes on
         if abs(line.x0 - prev.x0) > 2 and (  # equal left edges = an indented block, not centred text
                 is_centered(line, left, right) or is_centered(prev, prev_left, prev_right)):
-            return True
-        if BULLET.match(line.text):
             return True
         indent, prev_indent = line.x0 - left, prev.x0 - prev_left
         if indent - prev_indent > 0.8 * body and not BULLET.match(prev.text):
             return True
         # A line that ended although the next word still fitted is a real line break.
-        room = prev_right - prev.x1
-        return room > line.first_w + 0.5 * body and bool(
-            END_PUNCT.search(prev.text) or NEW_START.match(line.text))
+        return room > line.first_w + 0.5 * body and bool(ends or NEW_START.match(line.text))
 
 
 class Renderer:
@@ -1089,6 +1422,19 @@ def split_footnotes(lines, body, floor):
     return [ln for ln in lines if id(ln) not in ids], notes
 
 
+def level_tables(blocks, body):
+    """Give tables that stand side by side the same height, so they are read left to right."""
+    band = []
+    for block in sorted(blocks, key=lambda b: b.bbox[1]):
+        x0, top, x1, bottom = block.bbox
+        if band and top - band[0].bbox[1] <= 2.5 * body and all(
+                x1 <= b.bbox[0] + 2 or x0 >= b.bbox[2] - 2 for b in band):
+            block.bbox = (x0, band[0].bbox[1], x1, bottom)
+            band.append(block)
+        else:
+            band = [block]
+
+
 def page_blocks(flow, renderer, index, page, left, right, body, table_mode):
     """Add everything on one page to the flow, in reading order."""
     width, height = page.width, page.height
@@ -1133,6 +1479,8 @@ def page_blocks(flow, renderer, index, page, left, right, body, table_mode):
         else:
             loose.append(pic)
 
+    if table_mode != "image":
+        tables = [part for table in tables for part in unfold(table, flow.words)]
     objects = []
     for table in tables:
         if table_mode == "image" and table.bbox[2] <= width + 1:
@@ -1142,6 +1490,7 @@ def page_blocks(flow, renderer, index, page, left, right, body, table_mode):
         else:
             table.end = (index, table.bbox[3])
             objects.append(Block("table", index, table.bbox[1], bbox=table.bbox, obj=table))
+    level_tables(objects, body)
     objects += [b for b in (picture_block(renderer, index, page, p, left, right) for p in loose) if b]
     for frame in page.boxes:
         inner = [ln for ln in lines if inside(*center(ln), frame)]
@@ -1235,8 +1584,26 @@ def lines_html(lines, glued=(), words=frozenset()) -> str:
     return "".join(out)
 
 
-def cell_groups(cell):
-    """-> (groups of wrapped lines, ids of lines that continue a split word)."""
+def join_lines(lines, glued=()) -> str:
+    out = ""
+    for line in lines:
+        out += line.text if id(line) in glued or not out else " " + line.text
+    return out.strip()
+
+
+def cut_word(before: str, after: str, words) -> bool:
+    """True when a narrow column broke one word into two lines ("Trainin" + "g")."""
+    head, tail = before.split(), WORD.match(after)
+    if len(head) != 1 or not tail or not after[:1].islower() or not head[0][-1:].isalpha():
+        return False
+    a, b = head[0].casefold().lstrip("(\"'“‘"), tail[0].casefold()
+    if a + b in words:
+        return not (a in words and b in words)
+    return bool(words) and len(b) <= 2 and a not in words and b not in words
+
+
+def cell_groups(cell, words=frozenset()):
+    """-> (groups of wrapped lines, ids of lines that continue a cut word)."""
     lines = merge_rows(cell["lines"])
     if not lines:
         return [], set()
@@ -1244,87 +1611,185 @@ def cell_groups(cell):
     inner = x1 - x0 - 2 * max(0, min(ln.x0 for ln in lines) - x0)  # width available for text
     groups, glued = [[lines[0]]], set()
     for prev, line in zip(lines, lines[1:]):
-        if inner - (prev.x1 - prev.x0) > line.first_w + 0.6 * line.size:
+        start = line.text.split()[:1]
+        parallel = start == groups[-1][0].text.split()[:1] and line.text[:1].isupper()  # "Yes to" / "Yes to"
+        if parallel or BULLET.match(line.text) or inner - (prev.x1 - prev.x0) > line.first_w + 0.6 * line.size:
             groups.append([line])  # a real line break
             continue
         groups[-1].append(line)
-        head, tail = prev.text.split()[-1:], line.text.split()[:1]
-        if head and tail and tail[0][0].islower() and head[0][-1].isalpha():
-            letter = (prev.x1 - prev.x0) / max(len(prev.text), 1)
-            if letter * (len(head[0]) + len(tail[0])) > 0.9 * inner:
-                glued.add(id(line))  # one long word broken in two by a narrow column
+        if prev.x1 - prev.x0 > 0.75 * inner and cut_word(prev.text, line.text, words):
+            glued.add(id(line))
     return groups, glued
 
 
-def cell_text(cell) -> str:
-    groups, glued = cell_groups(cell)
-    out = ""
-    for line in (ln for group in groups for ln in group):
-        out += line.text if id(line) in glued else " " + line.text
-    return out.strip()
+def cell_text(cell, words=frozenset()) -> str:
+    groups, glued = cell_groups(cell, words)
+    return " ".join(join_lines(group, glued) for group in groups).strip()
 
 
 def cell_html(cell, words=frozenset()) -> str:
     """Wrapped lines are rejoined; real line breaks inside a cell are kept."""
-    groups, glued = cell_groups(cell)
+    groups, glued = cell_groups(cell, words)
     parts = [lines_html(group, glued, words) for group in groups]
     parts += [f'<img src="../images/{name}" alt=""/>' for name in cell["imgs"]]
     return "<br/>".join(parts)
 
 
+def text_em(text: str) -> float:
+    """Rough width of a text in a reading font, in font sizes."""
+    width = 0.0
+    for ch in text:
+        if ch in "ijl.,;:'!|’‘ ":
+            width += 0.28
+        elif ch in 'ftrI()[]/-"“”':
+            width += 0.36
+        elif ch in "mwMW%@&":
+            width += 0.85
+        elif ch >= "⺀":
+            width += 1.0
+        elif ch.isupper():
+            width += 0.7
+        else:
+            width += 0.5
+    return width
+
+
+def cell_widths(cell, words):
+    """-> (longest word, longest paragraph) of a cell, in font sizes."""
+    groups, glued = cell_groups(cell, words)
+    texts = [join_lines(group, glued) for group in groups]
+    longest = max((text_em(w) for t in texts for w in re.split(r"\s+|(?<=[-–—])", t)), default=0.0)
+    full = max((text_em(t) for t in texts), default=0.0)
+    if any(line.bold for line in cell["lines"]):
+        longest, full = longest * 1.08, full * 1.08
+    if cell["imgs"]:
+        longest, full = max(longest, 3.0), max(full, 8.0)
+    return longest, full
+
+
+def table_layout(table, words):
+    """-> (font class, column widths, fits) of a grid for a phone screen."""
+    n = table.ncols
+    low, high, spanning = [0.8] * n, [0.8] * n, []
+    for cell in table.cells:
+        longest, full = cell_widths(cell, words)
+        if cell["cs"] == 1:
+            low[cell["c"]] = max(low[cell["c"]], longest)
+            high[cell["c"]] = max(high[cell["c"]], full)
+        else:
+            spanning.append((cell["c"], cell["cs"], longest))
+    for css, scale in TABLE_FONTS:
+        px = 16 * scale
+        pad = 0.6 * px + 2
+        least = [w * px + pad for w in low]
+        for c, cs, longest in spanning:
+            lack = longest * px + pad - sum(least[c:c + cs])
+            if lack > 0:
+                least[c:c + cs] = [w + lack / cs for w in least[c:c + cs]]
+        if sum(least) <= SCREEN:
+            break
+    else:
+        return css, least, False
+    most = [max(a, min(w * px + pad, 0.7 * SCREEN)) for a, w in zip(least, high)]
+    if sum(most) <= SCREEN:
+        return css, [w * SCREEN / sum(most) for w in most], True
+    share = (SCREEN - sum(least)) / max(sum(most) - sum(least), 1e-6)
+    return css, [a + (b - a) * share for a, b in zip(least, most)], True
+
+
+def table_rows(table) -> dict:
+    rows = defaultdict(list)
+    for cell in sorted(table.cells, key=lambda c: (c["r"], c["c"])):
+        rows[cell["r"]].append(cell)
+    return rows
+
+
+def full_rows(table) -> set:
+    """Rows with one text across the whole table: titles and section names."""
+    found = set()
+    for r, cells in table_rows(table).items():
+        filled = [c for c in cells if c["lines"] or c["imgs"]]
+        if table.ncols > 1 and len(filled) == 1 and filled[0]["cs"] == table.ncols:
+            found.add(r)
+    return found
+
+
+def heading_rows(table, words):
+    """-> (rows holding column names, rows holding titles)."""
+    rows, full = table_rows(table), full_rows(table)
+    first = next((r for r in range(table.nrows) if r not in full), None)
+    heads = set()
+    if first is not None and first < table.nrows - 1:
+        texts = {r: tuple(cell_text(c, words) for c in rows[r]) for r in range(table.nrows)}
+        names = [t for t in texts[first] if t]
+        if names and all(len(t) <= 40 and not NUMBER.match(t) for t in names):
+            below = [cell_text(c, words) for c in table.cells if c["r"] > first]
+            bold = all(line.bold for c in rows[first] for line in c["lines"])
+            repeats = sum(t == texts[first] for t in texts.values()) > 1
+            if (table.header and first == 0) or bold or repeats or any(map(NUMBER.match, below)):
+                heads = {r for r, t in texts.items() if t == texts[first]}
+    lead = next((r for r in range(table.nrows) if r not in full), 0)
+    titles = {r for r in full if r < lead or r + 1 in heads}
+    return heads, titles
+
+
 def table_html(table, mode, words=frozenset()) -> str:
     """Always fits the screen: a grid with wrapping text, or stacked rows when too wide."""
-    n = table.ncols
-    cells = sorted(table.cells, key=lambda c: (c["r"], c["c"]))
-    longest = [1] * n
-    for cell in cells:
-        if cell["cs"] == 1:
-            longest[cell["c"]] = max([longest[cell["c"]]] + [len(w) for w in cell_text(cell).split()])
-    need = [min(v, 16) + 1 for v in longest]
-    first_row = [cell_text(c) for c in cells if c["r"] == 0]
-    labelled = table.header or (table.nrows >= 2 and all(
-        t and len(t) <= 30 and not re.fullmatch(r"[\d\s.,%$+-]+", t) for t in first_row))
+    n, rows = table.ncols, table_rows(table)
+    css, widths, fits = table_layout(table, words)
+    heads, titles = heading_rows(table, words)
     if mode == "auto":
-        capacity = 44 if n <= 3 else 50 if n <= 5 else 56
-        mode = "stack" if n >= 3 and table.nrows >= 2 and (n >= 9 or sum(need) > capacity) else "grid"
+        size = 16 * dict(TABLE_FONTS)[css]
+        # A cell that would run for more than a screen makes a grid hard to read.
+        tall = n >= 3 and any(
+            cell_widths(c, words)[1] * size > 18 * (sum(widths[c["c"]:c["c"] + c["cs"]]) - 0.6 * size - 2)
+            for c in table.cells)
+        mode = "stack" if n >= 3 and table.nrows >= 2 and (tall or not fits) else "grid"
 
     if mode == "stack":
-        labels = [""] * n
+        first = min(heads, default=next((r for r in range(table.nrows) if r not in titles), 0))
+        names = [cell_text(c, words) for c in rows[first]]
+        labelled = bool(heads) or (table.nrows - first >= 2 and all(
+            t and len(t) <= 30 and not NUMBER.match(t) for t in names))
+        labels, label_rows = [""] * n, set()
         if labelled:
-            for cell in cells:
-                if cell["r"] == 0:
-                    for k in range(cell["c"], min(n, cell["c"] + cell["cs"])):
-                        labels[k] = cell_html(cell, words).replace("<b>", "").replace("</b>", "")
-        records = []
-        for r in range(1 if labelled else 0, table.nrows):
+            label_rows = set(range(first, first + max(c["rs"] for c in rows[first])))
+            for cell in (c for r in sorted(label_rows) for c in rows[r]):
+                text = esc(cell_text(cell, words))
+                for k in range(cell["c"], min(n, cell["c"] + cell["cs"])):
+                    if text and text not in labels[k]:
+                        labels[k] = f"{labels[k]} – {text}" if labels[k] else text
+        out = []
+        for r in range(table.nrows):
+            if r in titles:
+                out.append('<p class="caption">' + "".join(cell_html(c, words) for c in rows[r]) + "</p>")
+                continue
+            if r in label_rows or r in heads:
+                continue
             items = []
-            for cell in cells:
-                value = cell_html(cell, words) if cell["r"] == r else ""
+            for cell in rows[r]:
+                value, label = cell_html(cell, words), labels[cell["c"]]
                 if value:
-                    label = labels[cell["c"]]
                     items.append(f"<p><b>{label}:</b> {value}</p>" if label else f"<p>{value}</p>")
             if items:
-                records.append('<div class="record">' + "".join(items) + "</div>")
-        return "\n".join(records)
+                out.append('<div class="record">' + "".join(items) + "</div>")
+        return "\n".join(out)
 
-    total = max(table.bounds[-1] - table.bounds[0], 1)
-    shares = [0.5 * (table.bounds[i + 1] - table.bounds[i]) / total + 0.5 * need[i] / sum(need)
-              for i in range(n)]
-    cols = "".join(f'<col style="width:{100 * s:.1f}%"/>' for s in shares)
+    cols = "".join(f'<col style="width:{100 * w / sum(widths):.1f}%"/>' for w in widths)
     starts, covered = defaultdict(dict), set()
-    for cell in cells:
+    for cell in (c for r in sorted(rows) for c in rows[r]):
         if (cell["r"], cell["c"]) in covered:
             continue
         covered |= {(r, k) for r in range(cell["r"], cell["r"] + cell["rs"])
                     for k in range(cell["c"], cell["c"] + cell["cs"])}
         starts[cell["r"]][cell["c"]] = cell
-    rows = []
+    lines = []
     for r in range(table.nrows):
         out, k = [], 0
+        tag = "th" if r in heads or r in titles else "td"
         while k < n:
             cell = starts[r].get(k)
             if cell:
-                tag = "th" if table.header and r == 0 else "td"
                 span = f' colspan="{cell["cs"]}"' if cell["cs"] > 1 else ""
                 if cell["rs"] > 1:
                     span += f' rowspan="{cell["rs"]}"'
@@ -1332,11 +1797,105 @@ def table_html(table, mode, words=frozenset()) -> str:
                 k += cell["cs"]
             else:
                 if (r, k) not in covered:
-                    out.append("<td></td>")
+                    out.append(f"<{tag}></{tag}>")
                 k += 1
-        rows.append("<tr>" + "".join(out) + "</tr>")
-    size = "t3" if n <= 3 else "t5" if n <= 6 else "t9"
-    return f'<table class="{size}"><colgroup>{cols}</colgroup><tbody>\n' + "\n".join(rows) + "\n</tbody></table>"
+        lines.append("<tr>" + "".join(out) + "</tr>")
+    return f'<table class="{css}"><colgroup>{cols}</colgroup><tbody>\n' + "\n".join(lines) + "\n</tbody></table>"
+
+
+def make_table(cells):
+    """A table made from some cells of a bigger one, with its own rows and columns."""
+    cells = [dict(c) for c in cells]
+    xs = cluster_values([c["box"][0] for c in cells] + [c["box"][2] for c in cells])
+    ys = cluster_values([c["box"][1] for c in cells] + [c["box"][3] for c in cells])
+    near = lambda vals, v: min(range(len(vals)), key=lambda i: abs(vals[i] - v))
+    for c in cells:
+        x0, y0, x1, y1 = c["box"]
+        c["c"], c["r"] = near(xs, x0), near(ys, y0)
+        c["cs"], c["rs"] = max(1, near(xs, x1) - c["c"]), max(1, near(ys, y1) - c["r"])
+    used = sorted({c["r"] for c in cells if c["lines"] or c["imgs"]})  # drop empty rows
+    if len(xs) < 2 or not used:
+        return None
+    kept = []
+    for c in cells:
+        covered = [i for i, r in enumerate(used) if c["r"] <= r < c["r"] + c["rs"]]
+        if covered:
+            kept.append(dict(c, r=covered[0], rs=len(covered)))
+    box = (xs[0], min(c["box"][1] for c in kept), xs[-1], max(c["box"][3] for c in kept))
+    return Table(box, xs, len(used), kept)
+
+
+def repeated_columns(table):
+    """Where column names repeat across a row, as in two tables printed side by side.
+
+    -> (names, x of each further copy, left edge of the first copy, shared first column?)
+    """
+    for cells in table_rows(table).values():
+        filled = [(c, norm(cell_text(c))) for c in cells]
+        filled = [(c, t) for c, t in filled if t]
+        for shared in (0, 1):  # a first column of row names used by every copy
+            part = filled[shared:]
+            keys = [t for _, t in part]
+            for copies in (2, 3):
+                size = len(keys) // copies
+                if (size >= 2 and len(keys) == size * copies and keys == keys[:size] * copies
+                        and len(set(keys[:size])) > 1 and not any(k.isdigit() for k in keys)):
+                    cuts = [part[i * size][0]["box"][0] for i in range(1, copies)]
+                    return keys[:size], cuts, part[0][0]["box"][0], bool(shared)
+    return None
+
+
+def split_side_by_side(table):
+    """Tables printed next to each other (Day 1 | Day 2) -> one table per section, in
+    reading order. None when the table is not built like that."""
+    found = repeated_columns(table)
+    if not found:
+        return None
+    names, cuts, start, shared = found
+    titles, sides = [], [[] for _ in range(len(cuts) + 1)]
+    for cell in table.cells:
+        x0, x1 = cell["box"][0], cell["box"][2]
+        if cell["cs"] == table.ncols:
+            titles.append(cell)  # a title over everything
+        elif any(x0 < cut - 3 and x1 > cut + 3 for cut in cuts):
+            if cell["lines"] or cell["imgs"]:
+                return None
+        elif shared and x1 <= start + 3:
+            for side in sides:
+                side.append(cell)
+        else:
+            sides[sum((x0 + x1) / 2 > cut for cut in cuts)].append(cell)
+
+    sections = []
+    for side in sides:
+        part = make_table(side) if side else None
+        if not part:
+            return None
+        rows, full = table_rows(part), full_rows(part)
+        begin = []
+        for r in range(part.nrows):
+            keys = [norm(cell_text(c)) for c in rows[r]]
+            if [k for k in keys if k][int(shared):] == names:
+                begin.append(r - 1 if r - 1 in full else r)
+        edges = [0, *begin[1:], part.nrows]
+        pieces = [make_table([c for c in part.cells if a <= c["r"] < b]) for a, b in zip(edges, edges[1:]) if a < b]
+        sections.append([p for p in pieces if p])
+    ordered = [side[i] for i in range(max(map(len, sections))) for side in sections if i < len(side)]
+    if titles:  # keep a title that spans both halves above the first part
+        first = ordered[0]
+        for c in first.cells:
+            c["r"] += 1
+        top = titles[0]
+        first.cells.insert(0, dict(top, r=0, c=0, rs=1, cs=first.ncols))
+        first.nrows += 1
+    return ordered
+
+
+def unfold(table, words):
+    """Side-by-side tables that cannot fit the screen are shown one after the other."""
+    if table_layout(table, words)[2]:
+        return [table]
+    return split_side_by_side(table) or [table]
 
 
 def join_split_tables(blocks, pages):
@@ -1347,10 +1906,11 @@ def join_split_tables(blocks, pages):
         if block.kind == "table" and prev and prev.kind == "table":
             a, b = prev.obj, block.obj
             page, bottom = a.end
-            if (block.page == page + 1 and a.ncols == b.ncols
+            head = lambda t: [cell_text(c) for c in t.cells if c["r"] == 0]
+            new_title = 0 in full_rows(b) and head(a) != head(b)
+            if (block.page == page + 1 and a.ncols == b.ncols and not new_title
                     and bottom > 0.7 * pages[page].height and b.bbox[1] < 0.3 * pages[block.page].height
                     and all(abs((x - a.bounds[0]) - (y - b.bounds[0])) < 8 for x, y in zip(a.bounds, b.bounds))):
-                head = lambda t: [cell_text(c) for c in t.cells if c["r"] == 0]
                 skip = 1 if head(a) == head(b) else 0  # repeated header row
                 a.cells += [dict(c, r=c["r"] + a.nrows - skip) for c in b.cells if c["r"] >= skip]
                 a.nrows += b.nrows - skip
@@ -1476,6 +2036,7 @@ table.t3 { font-size: 0.9em; } table.t5 { font-size: 0.8em; } table.t9 { font-si
 .record { border: 1px solid #888; padding: 0.4em 0.6em; margin: 0.6em 0;
           page-break-inside: avoid; break-inside: avoid; }
 .record p { margin: 0.15em 0; }
+p.caption { margin: 1em 0 0.3em; font-weight: bold; }
 .box { border: 1px solid #888; border-radius: 0.3em; padding: 0.5em 0.8em; margin: 0.8em 0; }
 .box p { margin: 0.2em 0; }
 nav ol { list-style-type: none; margin: 0; padding: 0; }
@@ -1646,6 +2207,7 @@ def convert(data, password="", title="Book", author="", lang="en", use_cover=Tru
         if strip_repeats:
             remove_headers_footers(pages, body)
             remove_decorations(pages)
+        attach_labels(pages, body)
         mark_split_images(pages)
         edges, pitch = content_edges(pages, body), line_pitch(pages, body)
         contents = contents_pages(pages)
@@ -1661,7 +2223,9 @@ def convert(data, password="", title="Book", author="", lang="en", use_cover=Tru
             if show_cover and len(pages) > 1:
                 skip.add(0)  # already shown as the cover
 
+        words = vocabulary(pages)
         flow = Flow(body, pitch)
+        flow.words = words
         for i, page in enumerate(pages):
             progress(0.7 + 0.25 * i / len(pages), f"Building page {i + 1} of {len(pages)}")
             if i in skip:
@@ -1685,124 +2249,11 @@ def convert(data, password="", title="Book", author="", lang="en", use_cover=Tru
         if len(toc) < 2:
             source, toc = "page groups (no headings found)", toc_by_pages(blocks, len(pages))
 
-        documents, places, words = [], {}, vocabulary(pages)
+        documents, places = [], {}
         for n, chapter in enumerate(split_chapters(blocks)):
             name = f"ch{n + 1:03d}.xhtml"
             for block in chapter:
                 for anchor, _ in block.anchors:
                     places[anchor] = f"text/{name}#{anchor}"
             documents.append((name, "\n".join(block_html(b, table_mode, words) for b in chapter)))
-        if not documents:
-            documents = [("ch001.xhtml", "<p></p>")]
-        links = [(level, name, places[a]) for level, name, a in toc if a in places]
-        if not links:
-            links = [(1, title, f"text/{documents[0][0]}")]
-        epub = write_epub(title, author, lang, documents, links, renderer.files, cover, show_cover)
-        report = {
-            "pages": len(pages),
-            "chapters": len(documents),
-            "images": sum(b.kind == "img" for b in blocks),
-            "tables": sum(b.kind == "table" for b in blocks),
-            "toc": links,
-            "toc_source": source,
-            "problems": [(i + 1, p.problem) for i, p in enumerate(pages) if p.problem],
-            "no_text": sum(len(l.text) for p in pages for l in p.lines) < 20 * len(pages),
-        }
-        progress(1.0, "Done")
-        return epub, report
-    finally:
-        doc.close()
-
-
-# ---------------------------------------------------------------- Streamlit UI
-TABLE_MODES = {"auto": "Auto (stack very wide tables)", "grid": "Always a table",
-               "stack": "Always stacked rows", "image": "Picture of the table"}
-
-
-@st.cache_resource
-def conversion_lock():
-    return threading.Lock()  # PDFium cannot run two conversions at once
-
-
-def main():
-    st.set_page_config(page_title="PDF to EPUB", page_icon="📚")
-    st.title("📚 PDF to EPUB")
-    upload = st.file_uploader("Choose a PDF", type=["pdf"])
-    if not upload:
-        return
-    data = upload.getvalue()
-
-    def read_metadata(password=None):
-        with conversion_lock():
-            doc = pdfium.PdfDocument(data, password=password)
-            try:
-                return doc.get_metadata_dict()
-            finally:
-                doc.close()
-
-    password = ""
-    try:
-        meta = read_metadata()
-    except Exception as error:
-        if "password" not in str(error).lower():
-            st.error(f"Could not open this PDF: {error}")
-            return
-        password = st.text_input("This PDF is locked. Password:", type="password")
-        if not password:
-            return
-        try:
-            meta = read_metadata(password)
-        except Exception:
-            st.error("Wrong password.")
-            return
-
-    stem = re.sub(r"\.pdf$", "", upload.name, flags=re.I)
-    junk = re.compile(r"\s*(untitled|anonymous|unknown|microsoft word - .*)?\s*", re.I)
-    guess = lambda key, fallback: fallback if junk.fullmatch(meta.get(key) or "") else meta[key]
-    title = st.text_input("Book title", value=guess("Title", stem))
-    author = st.text_input("Author", value=guess("Author", ""))
-    with st.expander("Options"):
-        table_mode = st.selectbox("Tables", list(TABLE_MODES), format_func=TABLE_MODES.get)
-        use_cover = st.checkbox("Use page 1 as the cover", value=True)
-        strip_repeats = st.checkbox("Remove page headers, footers and page numbers", value=True)
-        clean_toc = st.checkbox("Replace the printed contents page with a clickable one", value=True)
-        max_px = st.select_slider("Largest image side (pixels)", options=[1200, 1600, 2000], value=1600)
-        lang = st.text_input("Language code", value="en")
-
-    settings = dict(title=title, author=author, lang=lang, use_cover=use_cover, strip_repeats=strip_repeats,
-                    clean_toc=clean_toc, table_mode=table_mode, max_px=max_px)
-    signature = (upload.name, len(data), tuple(settings.values()))
-    if st.button("Convert to EPUB", type="primary"):
-        bar = st.progress(0.0, text="Starting...")
-        try:
-            with conversion_lock():
-                epub, report = convert(data, password=password,
-                                       progress=lambda f, t: bar.progress(min(f, 1.0), text=t), **settings)
-            st.session_state["result"] = (signature, epub, report)
-        except Exception as error:
-            st.error("Conversion failed. Please send a screenshot of the details below.")
-            st.exception(error)
-        bar.empty()
-
-    result = st.session_state.get("result")
-    if not result or result[0] != signature:
-        return
-    _, epub, report = result
-    st.success(f"Done: {report['pages']} pages, {report['chapters']} chapters, "
-               f"{report['images']} images, {report['tables']} tables.")
-    if report["problems"]:
-        number, reason = report["problems"][0]
-        st.warning(f"{len(report['problems'])} page(s) could not be read normally and were kept as pictures. "
-                   f"First one: page {number}, {reason}")
-    if report["no_text"]:
-        st.warning("This PDF has little or no selectable text (probably a scan), "
-                   "so its pages are kept mostly as pictures.")
-    filename = re.sub(r'[\\/:*?"<>|]+', " ", title).strip() or "book"
-    st.download_button("⬇️ Download EPUB", data=epub, file_name=f"{filename}.epub",
-                       mime="application/epub+zip")
-    with st.expander(f"Table of contents ({len(report['toc'])} entries, from {report['toc_source']})"):
-        st.text("\n".join("    " * (level - 1) + name for level, name, _ in report["toc"]))
-
-
-if __name__ == "__main__":
-    main()
+        if not docume
