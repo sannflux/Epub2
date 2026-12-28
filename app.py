@@ -30,6 +30,10 @@ from PIL import Image
 logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
 LIGATURES = {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl"}
+# Adobe "Expert" fonts keep old-style numbers and small capitals in private codes,
+# which a phone shows as blank boxes.
+EXPERT = {**{0xF730 + i: str(i) for i in range(10)},
+          **{0xF761 + i: chr(ord("A") + i) for i in range(26)}}
 XML_BAD = re.compile("[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 CID = re.compile(r"\(cid:\d+\)")
 END_PUNCT = re.compile(r"""[.!?…:"'”’」』\]\)>»*~\u3002\uff01\uff1f]\s*$""")
@@ -40,6 +44,8 @@ CHAPTER = re.compile(
     r"afterword|foreword|preface|introduction|appendix|bab)\b", re.I)
 PAGE_NUM = re.compile(
     r"^\W*(page\s*|hal(aman)?\s*)?(\d{1,4}|[ivx]{1,7})(\s*(of|/|dari)\s*\d{1,4})?\W*$", re.I)
+WEB_ADDRESS = re.compile(r"^\W*(https?://|www\.)\S+\W*$", re.I)
+NOTE_MARK = re.compile(r"^\s*[*†‡§]")
 LEADER = re.compile(r"((\.\s?){4,}|…{2,}|·{4,}|_{4,})\s*\d{0,4}\s*$")
 CHAPTER_LINE = re.compile(
     r"^((chapter|ch\.?|episode|ep\.?|bab)\s*\d+\s*([:.\-–—]\s*[^.]{0,60})?|prologue|epilogue)$", re.I)
@@ -64,6 +70,7 @@ def clean(text: str) -> str:
     text = XML_BAD.sub("", text)
     for bad, good in LIGATURES.items():
         text = text.replace(bad, good)
+    text = text.translate(EXPERT)
     return text.replace("\uf0b7", "•").replace("\uf0a7", "•").replace("\xa0", " ")
 
 
@@ -417,7 +424,7 @@ def make_line(seg):
         if c["text"].isspace():
             spaced = True
             continue
-        if prev and (spaced or c["x0"] - prev["x1"] > 0.2 * size):
+        if prev and (spaced or c["x0"] - prev["x1"] > 0.13 * size):
             first_w = first_w or prev["x1"] - solid[0]["x0"]
             runs[-1][0] += " "
         sup = c["size"] < 0.78 * size and c["bottom"] < base - 0.15 * size
@@ -468,6 +475,35 @@ def is_colored(obj) -> bool:
     if len(color) == 4:  # CMYK
         return any(isinstance(v, (int, float)) and v > 0.02 for v in color)
     return any(isinstance(v, (int, float)) and v < 0.98 for v in color)
+
+
+def is_white(color) -> bool:
+    """A plain gray, RGB or CMYK colour that looks like paper."""
+    values = color if isinstance(color, (tuple, list)) else (color,)
+    if not all(isinstance(v, (int, float)) for v in values):
+        return False
+    if len(values) == 4:  # CMYK
+        return all(v <= 0.02 for v in values)
+    return len(values) in (1, 3) and all(v >= 0.98 for v in values)
+
+
+def visible_shapes(page):
+    """The page without its invisible rectangles. Desktop publishing programs (QuarkXPress,
+    InDesign) put a white, borderless frame behind each text block, which would otherwise
+    be read as the borders of a table or of a text box."""
+    colored = [o for o in [*page.rects, *page.curves]
+               if o.get("fill") and not is_white(o.get("non_stroking_color"))]
+
+    def seen(o):
+        if o.get("object_type") != "rect" or o.get("stroke"):
+            return True
+        if o.get("fill") and not is_white(o.get("non_stroking_color")):
+            return True
+        # white on top of a colour (a cell of a shaded panel) can be seen
+        return any(o["x0"] < c["x1"] and c["x0"] < o["x1"] and o["top"] < c["bottom"] and c["top"] < o["bottom"]
+                   for c in colored)
+
+    return page.filter(seen)
 
 
 def extract_tables(page, box, chars):
@@ -876,10 +912,11 @@ def extract_pages(data, password, doc, progress):
             progress(0.7 * i / total, f"Reading page {i + 1} of {total}")
             try:
                 box = view_box(page)
+                shown = visible_shapes(page)
                 chars, garbled, angle, sideways = page_chars(page, box)
-                rest, diagrams = page, find_diagrams(page, box, chars)
+                rest, diagrams = shown, find_diagrams(shown, box, chars)
                 if diagrams:  # nothing inside a flow chart is read as text or as a table
-                    rest = page.filter(functools.partial(outside_of, areas=diagrams, box=box))
+                    rest = shown.filter(functools.partial(outside_of, areas=diagrams, box=box))
                     chars = [c for c in chars if not any(inside(
                         (c["x0"] + c["x1"]) / 2, (c["top"] + c["bottom"]) / 2, d) for d in diagrams)]
                 tables, chars, single = extract_tables(rest, box, chars)
@@ -895,11 +932,11 @@ def extract_pages(data, password, doc, progress):
                 complete_figures(pdf_page, figures, lines, box[2] - box[0], box[3] - box[1])
                 pics = page_pics(rest, box) + figures
                 if figures and not lines and not tables:
-                    pics = [Pic(art_page(page, box, pics, box[2] - box[0], box[3] - box[1]), kind="figure")]
+                    pics = [Pic(art_page(shown, box, pics, box[2] - box[0], box[3] - box[1]), kind="figure")]
                 pages.append(PageData(box[2] - box[0], box[3] - box[1], lines, tables,
                                       pics, page_links(doc, pdf_page),
                                       garbled, angle, len(page.curves), boxes,
-                                      backings(page, box) if figures else []))
+                                      backings(shown, box) if figures else []))
             except Exception as error:
                 # Keep the page as a picture instead of failing the whole book.
                 w, h = doc[i].get_size()
@@ -925,7 +962,8 @@ def remove_headers_footers(pages, body):
     def key(line, page):
         if line.bottom <= page.height * 0.10:
             zone = "top"
-        elif line.top >= page.height * 0.89:
+        # an advert line with a web address often sits a little higher than the page number
+        elif line.top >= page.height * (0.8 if WEB_ADDRESS.match(line.text.strip()) else 0.89):
             zone = "bottom"
         else:
             return None
@@ -944,7 +982,8 @@ def remove_headers_footers(pages, body):
             if k:
                 if PAGE_NUM.match(line.text.strip()) and line.size <= body * 1.2:
                     continue
-                needed = 3 if line.size < body * 0.95 else max(3, 0.2 * len(pages))
+                small = line.size < body * 0.95 or WEB_ADDRESS.match(line.text.strip())
+                needed = 3 if small else max(3, 0.2 * len(pages))
                 if line.size <= body * 1.15 and len(seen[k]) >= needed:
                     continue
             keep.append(line)
@@ -1503,9 +1542,14 @@ def split_footnotes(lines, body, floor):
     """-> (other lines, small-print lines at the foot of the page, below `floor`)."""
     above = sorted(lines, key=lambda ln: ln.top)
     notes = []
-    while above and above[-1].size <= 0.88 * body and above[-1].top > floor:
+    while above and above[-1].size <= 0.93 * body and above[-1].top > floor:
         notes.insert(0, above.pop())
-    if not notes or not any(ln.size > 0.88 * body for ln in above):
+    if not notes or not any(ln.size > 0.93 * body for ln in above):
+        return lines, []
+    # Print only slightly smaller than the text must look like a whole footnote: it starts
+    # with a mark and ends here. A note that runs on to the next page stays in the text flow.
+    if any(ln.size > 0.88 * body for ln in notes) and not (
+            NOTE_MARK.match(notes[0].text) and END_PUNCT.search(notes[-1].text)):
         return lines, []
     ids = {id(ln) for ln in notes}
     return [ln for ln in lines if id(ln) not in ids], notes
