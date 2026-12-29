@@ -436,7 +436,9 @@ def make_line(seg):
         prev, spaced = c, False
     x0, x1 = solid[0]["x0"], max(c["x1"] for c in solid)
     font = Counter(c.get("font", "") for c in solid).most_common(1)[0][0]
-    return Line(x0, min(c["top"] for c in solid), x1, max(c["bottom"] for c in solid),
+    # a raised first letter must not move the top of its line: the next line would seem far away
+    top = min((c["top"] for c in solid if c["size"] <= 1.25 * size), default=min(c["top"] for c in solid))
+    return Line(x0, top, x1, max(c["bottom"] for c in solid),
                 runs, size, first_w or x1 - x0, font)
 
 
@@ -1404,6 +1406,9 @@ class Flow:
         item = self.cur.lines[0]
         if BULLET.match(item.text) and item.x0 + 0.4 * body < line.x0 < item.x0 + 4 * body:
             return bool(ends) and room > line.first_w + 2 * body  # the hanging part of a list item
+        if (not ends and room < 0.5 * body and item.x0 + 0.8 * body < line.x0 < item.x0 + 4 * body
+                and not is_centered(line, left, right)):
+            return False  # a hanging indent (chat comments, profile entries) under a full line
         centred = is_centered(line, left, right) and is_centered(prev, prev_left, prev_right)
         if (not ends and line.text[:1].islower() and not prev.text.rstrip().endswith(":")
                 and (centred or room < 0.3 * (prev_right - prev_left))):
@@ -1636,7 +1641,14 @@ def page_blocks(flow, renderer, index, page, left, right, body, table_mode):
         for ln in merge_rows(inner):
             sub.add_line(ln, index, frame[0] + padding, frame[2] - padding)
         sub.close()
-        objects.append(Block("box", index, frame[1], bbox=frame, obj=sub.blocks))
+        block = Block("box", index, frame[1], bbox=frame, obj=sub.blocks)
+        above = min(ln.top for ln in inner) - frame[1]
+        below = frame[3] - max(ln.bottom for ln in inner)
+        # an edge cut by a page break has other padding than the edge opposite to it
+        block.cut_top, block.cut_bottom = above - below > 8, abs(below - above) > 8
+        block.last_page, block.last_bottom = index, frame[3]
+        block.room = frame[2] - padding - max(sub.last[0].x1, 0)  # space left on its last line
+        objects.append(block)
     floor = max([0.6 * height] + [b.bbox[3] - 2 for b in objects])  # notes come after any picture
     lines, notes = split_footnotes(lines, body, floor)
     for element, col_left, col_right in order_elements(lines, objects, left, right):
@@ -1811,12 +1823,14 @@ def table_layout(table, words):
             high[cell["c"]] = max(high[cell["c"]], full)
         else:
             spanning.append((cell["c"], cell["cs"], longest))
-    for css, scale in TABLE_FONTS:
+    # Reading fonts are often wider than the estimate. Try to leave room to spare first,
+    # so that no word is broken; settle for a tight fit only when nothing else fits.
+    for spare, (css, scale) in ((spare, font) for spare in (1.15, 1.0) for font in TABLE_FONTS):
         px = 16 * scale
         pad = 0.6 * px + 2
-        least = [w * px + pad for w in low]
+        least = [w * px * spare + pad for w in low]
         for c, cs, longest in spanning:
-            lack = longest * px + pad - sum(least[c:c + cs])
+            lack = longest * px * spare + pad - sum(least[c:c + cs])
             if lack > 0:
                 least[c:c + cs] = [w + lack / cs for w in least[c:c + cs]]
         if sum(least) <= SCREEN:
@@ -2054,6 +2068,40 @@ def join_split_tables(blocks, pages):
                 a.cells += [dict(c, r=c["r"] + a.nrows - skip) for c in b.cells if c["r"] >= skip]
                 a.nrows += b.nrows - skip
                 a.end = b.end
+                continue
+        out.append(block)
+    return out
+
+
+def join_split_boxes(blocks, pages, body):
+    """A box that continues on the next page becomes one box again, and so does its sentence."""
+    out = []
+    for block in blocks:
+        prev = out[-1] if out else None
+        if (block.kind == "box" and prev and prev.kind == "box" and block.page == prev.last_page + 1
+                and prev.cut_bottom and block.cut_top
+                and prev.last_bottom > 0.75 * pages[prev.last_page].height
+                and block.bbox[1] < 0.15 * pages[block.page].height
+                and abs((prev.bbox[2] - prev.bbox[0]) - (block.bbox[2] - block.bbox[0])) < 4):
+            rest = list(block.obj)
+            a, b = prev.obj[-1] if prev.obj else None, rest[0] if rest else None
+            if a and b and a.kind == b.kind == "p":
+                text = a.text.rstrip()
+                if text.count("[") > text.count("]") or (prev.room < 1.5 * body and not END_PUNCT.search(text)):
+                    a.lines = a.lines + rest.pop(0).lines
+            prev.obj = prev.obj + rest
+            prev.anchors += block.anchors
+            prev.cut_bottom, prev.room = block.cut_bottom, block.room
+            prev.last_page, prev.last_bottom = block.last_page, block.last_bottom
+            continue
+        if (block.kind == "p" and prev and prev.kind == "box" and prev.obj and prev.obj[-1].kind == "p"
+                and block.page == prev.last_page + 1 and block.top < 0.15 * pages[block.page].height):
+            # the last few words of a box can be too short to be seen as a box of their own
+            head, tail = prev.obj[-1].text, block.text.rstrip()
+            if head.count("[") > head.count("]") and tail.count("]") > tail.count("[") and tail[-1:] in "]”":
+                prev.obj[-1].lines = prev.obj[-1].lines + block.lines
+                prev.anchors += block.anchors
+                prev.cut_bottom, prev.last_page = False, block.page
                 continue
         out.append(block)
     return out
@@ -2380,7 +2428,7 @@ def convert(data, password="", title="Book", author="", lang="en", use_cover=Tru
             left, right = page_edges(edges, i, page)
             safe_page_blocks(flow, renderer, i, page, left, right, body, table_mode)
         flow.close()
-        blocks = join_split_tables(flow.blocks, pages)
+        blocks = join_split_boxes(join_split_tables(flow.blocks, pages), pages, body)
 
         progress(0.96, "Writing the EPUB")
         useful = [e for e in outline if not GENERIC_TITLE.match(e[1])]
